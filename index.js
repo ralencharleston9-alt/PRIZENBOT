@@ -27,9 +27,7 @@ const GUILD_ID = process.env.GUILD_ID;
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || "";
 
 if (!TOKEN || !CLIENT_ID || !GUILD_ID) {
-  console.error(
-    "Missing BOT_TOKEN, CLIENT_ID, or GUILD_ID environment variable."
-  );
+  console.error("Missing BOT_TOKEN, CLIENT_ID, or GUILD_ID.");
   process.exit(1);
 }
 
@@ -38,7 +36,8 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.DirectMessages
   ]
 });
 
@@ -56,7 +55,8 @@ const defaultData = () => ({
   warnings: {},
   tickets: {},
   raidModeGuilds: [],
-  locks: {}
+  locks: {},
+  conversations: {}
 });
 
 let data = defaultData();
@@ -78,26 +78,26 @@ function loadData() {
       warnings: parsed.warnings || {},
       tickets: parsed.tickets || {},
       raidModeGuilds: parsed.raidModeGuilds || [],
-      locks: parsed.locks || {}
+      locks: parsed.locks || {},
+      conversations: parsed.conversations || {}
     };
   } catch (error) {
     console.error("Could not load data.json:", error.message);
-    console.error(
-      "The existing file was not overwritten. Back it up and repair its JSON before restarting."
-    );
+    console.error("Back up and repair the JSON file before restarting.");
     process.exit(1);
   }
 }
 
 function saveData() {
-  // Serialize writes so simultaneous button clicks do not corrupt the file.
-  saveQueue = saveQueue.then(async () => {
+  saveQueue = saveQueue.catch(() => {}).then(async () => {
     const tempFile = `${DATA_FILE}.tmp`;
+
     await fs.promises.writeFile(
       tempFile,
       JSON.stringify(data, null, 2),
       "utf8"
     );
+
     await fs.promises.rename(tempFile, DATA_FILE);
   });
 
@@ -142,6 +142,7 @@ async function isStaff(interaction) {
     const member = await interaction.guild.members.fetch(
       interaction.user.id
     );
+
     return member.roles.cache.has(STAFF_ROLE_ID);
   } catch {
     return false;
@@ -191,7 +192,12 @@ async function logToGuild(guild, message) {
         c.type === ChannelType.GuildText
     );
 
-    if (channel) await channel.send({ content: message });
+    if (channel) {
+      await channel.send({
+        content: message,
+        allowedMentions: { parse: [] }
+      });
+    }
   } catch (error) {
     console.error("Could not send security log:", error.message);
   }
@@ -216,6 +222,356 @@ async function safeReply(interaction, content) {
     console.error("Could not reply to interaction:", error.message);
   }
 }
+
+// ========================================
+// GITKLUB — TWO-WAY STAFF DM SYSTEM
+// ========================================
+
+function conversationKey(userId) {
+  return `${GUILD_ID}:${userId}`;
+}
+
+function getConversation(userId) {
+  return data.conversations[conversationKey(userId)] || null;
+}
+
+function createConversation(userId, staffId = null) {
+  const key = conversationKey(userId);
+
+  if (!data.conversations[key]) {
+    data.conversations[key] = {
+      guildId: GUILD_ID,
+      userId,
+      openedAt: Date.now(),
+      closedAt: null,
+      openedBy: staffId,
+      messages: []
+    };
+  }
+
+  return data.conversations[key];
+}
+
+function recordConversationMessage(userId, message) {
+  const conversation = createConversation(userId);
+
+  conversation.messages ||= [];
+  conversation.messages.push({
+    ...message,
+    at: Date.now()
+  });
+
+  // Keep the most recent 200 messages.
+  if (conversation.messages.length > 200) {
+    conversation.messages = conversation.messages.slice(-200);
+  }
+
+  return saveData();
+}
+
+async function getMainGuild() {
+  return client.guilds.fetch(GUILD_ID).catch(() => null);
+}
+
+async function isAuthorizedStaffUser(userId) {
+  const guild = await getMainGuild();
+  if (!guild) return false;
+
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (!member) return false;
+
+  if (
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    member.permissions.has(PermissionFlagsBits.ManageGuild)
+  ) {
+    return true;
+  }
+
+  return Boolean(
+    STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID)
+  );
+}
+
+async function getStaffMembers() {
+  const guild = await getMainGuild();
+  if (!guild || !STAFF_ROLE_ID) return [];
+
+  const role = await guild.roles.fetch(STAFF_ROLE_ID).catch(() => null);
+  if (!role) return [];
+
+  await guild.members.fetch().catch(() => null);
+
+  return [...role.members.values()];
+}
+
+function getDMContent(message) {
+  const text = message.content?.trim() || "";
+  const attachments = [...message.attachments.values()]
+    .map(file => file.url);
+
+  return [
+    text,
+    ...attachments.map(url => `Attachment: ${url}`)
+  ].filter(Boolean).join("\n").slice(0, 3500);
+}
+
+async function mirrorToStaff(userId, content, excludeId = null) {
+  const staffMembers = await getStaffMembers();
+
+  const embed = makeEmbed(
+    "PRIZEN | Member Message",
+    `**Member:** <@${userId}>\n` +
+    `**User ID:** \`${userId}\`\n\n` +
+    `**Message:**\n${content.slice(0, 3000) || "(No text content)"}\n\n` +
+    `Use \`!reply ${userId} your message\` to respond.`,
+    COLORS.purple
+  );
+
+  let delivered = 0;
+
+  for (const staff of staffMembers) {
+    if (staff.id === excludeId || staff.user.bot) continue;
+
+    try {
+      await staff.send({ embeds: [embed] });
+      delivered++;
+    } catch (error) {
+      console.warn(`Could not DM staff member ${staff.id}:`, error.message);
+    }
+  }
+
+  return delivered;
+}
+
+async function mirrorStaffReply(userId, staffId, content) {
+  const staffMembers = await getStaffMembers();
+
+  const embed = makeEmbed(
+    "PRIZEN | Staff Reply",
+    `**Member:** <@${userId}>\n` +
+    `**Staff:** <@${staffId}>\n\n` +
+    `**Reply:**\n${content.slice(0, 3000)}`,
+    COLORS.green
+  );
+
+  for (const staff of staffMembers) {
+    if (staff.id === staffId || staff.user.bot) continue;
+
+    try {
+      await staff.send({ embeds: [embed] });
+    } catch (error) {
+      console.warn(`Could not mirror staff reply to ${staff.id}:`, error.message);
+    }
+  }
+}
+
+async function sendMemberDM(userId, content) {
+  const user = await client.users.fetch(userId).catch(() => null);
+  if (!user) return false;
+
+  try {
+    await user.send({
+      embeds: [
+        makeEmbed(
+          "PRIZEN | Staff Message",
+          content.slice(0, 3500),
+          COLORS.purple
+        )
+      ],
+      allowedMentions: { parse: [] }
+    });
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function handleStaffDM(message, args) {
+  const command = (args.shift() || "").toLowerCase();
+
+  if (command === "help") {
+    return message.reply({
+      embeds: [
+        makeEmbed(
+          "Gitklub | Staff DM Commands",
+          [
+            "**Start a conversation**",
+            "`!dm USER_ID message`",
+            "",
+            "**Reply to a member**",
+            "`!reply USER_ID message`",
+            "",
+            "**Close a conversation**",
+            "`!close USER_ID`",
+            "",
+            "**Reopen a conversation**",
+            "`!reopen USER_ID`",
+            "",
+            "Member messages are automatically forwarded to staff.",
+            "Staff replies are delivered to the member and mirrored to other staff."
+          ].join("\n")
+        )
+      ]
+    });
+  }
+
+  if (command === "dm" || command === "reply") {
+    const userId = args.shift();
+    const content = args.join(" ").trim();
+
+    if (!userId || !/^\d{17,20}$/.test(userId)) {
+      return message.reply("Usage: `!dm USER_ID message`");
+    }
+
+    if (!content) {
+      return message.reply("You need to include a message.");
+    }
+
+    if (userId === message.author.id || userId === client.user.id) {
+      return message.reply("You cannot start a conversation with yourself or the bot.");
+    }
+
+    const guild = await getMainGuild();
+    if (!guild) return message.reply("The PRIZEN server is unavailable.");
+
+    const member = await guild.members.fetch(userId).catch(() => null);
+
+    if (!member || member.user.bot) {
+      return message.reply("That user must be a non-bot member of PRIZEN.");
+    }
+
+    const conversation = createConversation(userId, message.author.id);
+
+    if (command === "reply" && conversation.closedAt) {
+      return message.reply("This conversation is closed. Use `!reopen USER_ID` first.");
+    }
+
+    const sent = await sendMemberDM(userId, content);
+
+    if (!sent) {
+      return message.reply(
+        "I couldn't DM that member. They may have server DMs disabled."
+      );
+    }
+
+    conversation.closedAt = null;
+
+    await recordConversationMessage(userId, {
+      senderId: message.author.id,
+      senderType: "staff",
+      content,
+      action: command
+    });
+
+    await mirrorStaffReply(userId, message.author.id, content);
+
+    return message.reply(
+      `Message delivered to <@${userId}>.`
+    );
+  }
+
+  if (command === "close" || command === "reopen") {
+    const userId = args.shift();
+
+    if (!userId || !/^\d{17,20}$/.test(userId)) {
+      return message.reply(`Usage: \`!${command} USER_ID\``);
+    }
+
+    const conversation = getConversation(userId);
+
+    if (!conversation) {
+      return message.reply("No conversation exists for that member.");
+    }
+
+    if (command === "close") {
+      conversation.closedAt = Date.now();
+    } else {
+      conversation.closedAt = null;
+    }
+
+    await saveData();
+
+    const staffMembers = await getStaffMembers();
+
+    for (const staff of staffMembers) {
+      if (staff.id === message.author.id) continue;
+
+      try {
+        await staff.send(
+          `Conversation with <@${userId}> was ${command}d by <@${message.author.id}>.`
+        );
+      } catch {}
+    }
+
+    return message.reply(
+      `Conversation with <@${userId}> has been ${command}d.`
+    );
+  }
+
+  return message.reply("Unknown command. Use `!help` to see staff commands.");
+}
+
+async function handleGitklubDM(message) {
+  if (message.author.bot || message.guild) return;
+
+  const raw = message.content?.trim() || "";
+
+  // Staff commands are only available to authorized staff.
+  if (raw.startsWith("!")) {
+    const isAuthorized = await isAuthorizedStaffUser(message.author.id);
+
+    if (isAuthorized) {
+      const args = raw.slice(1).split(/\s+/);
+      return handleStaffDM(message, args);
+    }
+  }
+
+  const userId = message.author.id;
+  const content = getDMContent(message);
+
+  if (!content) {
+    return message.reply("Send a text message or an attachment so staff can review it.");
+  }
+
+  const conversation = createConversation(userId);
+
+  if (conversation.closedAt) {
+    conversation.closedAt = null;
+  }
+
+  await recordConversationMessage(userId, {
+    senderId: userId,
+    senderType: "member",
+    content
+  });
+
+  const delivered = await mirrorToStaff(userId, content);
+
+  if (delivered === 0) {
+    return message.reply(
+      "Your message was saved, but I couldn't deliver it to staff. Please try again later or use the PRIZEN support ticket."
+    );
+  }
+
+  return message.reply(
+    "Your message has been sent to PRIZEN staff. A staff member can reply to you here."
+  );
+}
+
+client.on(Events.MessageCreate, async message => {
+  if (message.guild || message.author.bot) return;
+
+  try {
+    await handleGitklubDM(message);
+  } catch (error) {
+    console.error("Gitklub DM system error:", error);
+
+    try {
+      await message.reply("Something went wrong processing your message.");
+    } catch {}
+  }
+});
 
 // ========================================
 // SLASH COMMANDS
@@ -311,7 +667,7 @@ async function registerCommands() {
 }
 
 // ========================================
-// GIVEAWAYS — PERSISTENT STORAGE
+// GIVEAWAYS
 // ========================================
 
 function giveawayRow(id, ended = false) {
@@ -328,36 +684,60 @@ function giveawayRow(id, ended = false) {
 function giveawayEmbed(giveaway, ended = false) {
   const entries = Object.keys(giveaway.entries || {}).length;
 
+  const embed = new EmbedBuilder()
+    .setColor(ended ? COLORS.dark : COLORS.purple)
+    .setTitle(ended ? "PRIZEN | GIVEAWAY ENDED" : "PRIZEN | COMMUNITY GIVEAWAY")
+    .setDescription(
+      ended
+        ? "This giveaway has officially ended. Thank you to everyone who participated."
+        : "A new community giveaway is live. Enter below for your chance to win."
+    )
+    .addFields(
+      {
+        name: "Prize",
+        value: `**${giveaway.prize}**`,
+        inline: false
+      },
+      {
+        name: "Hosted By",
+        value: `<@${giveaway.hostId}>`,
+        inline: true
+      },
+      {
+        name: "Entries",
+        value: `${entries}`,
+        inline: true
+      }
+    )
+    .setFooter({ text: "PRIZEN • Genuine Giveaways & Rewards" })
+    .setTimestamp();
+
   if (ended) {
-    return makeEmbed(
-      "🎉 PRIZEN GIVEAWAY ENDED",
-      `**Prize:** ${giveaway.prize}\n` +
-      `**Hosted by:** <@${giveaway.hostId}>\n` +
-      `**Entries:** ${entries}\n` +
-      (giveaway.winnerId
-        ? `**Winner:** <@${giveaway.winnerId}>`
-        : "No eligible entries, so there is no winner."),
-      COLORS.green
-    );
+    embed.addFields({
+      name: "Winner",
+      value: giveaway.winnerId
+        ? `<@${giveaway.winnerId}>`
+        : "No eligible entries",
+      inline: false
+    });
+  } else {
+    embed.addFields({
+      name: "Ends",
+      value: `<t:${Math.floor(giveaway.endAt / 1000)}:R>`,
+      inline: true
+    });
   }
 
-  return makeEmbed(
-    "🎉 PRIZEN GIVEAWAY",
-    `**Prize:** ${giveaway.prize}\n` +
-    `**Hosted by:** <@${giveaway.hostId}>\n` +
-    `**Entries:** ${entries}\n` +
-    `**Ends:** <t:${Math.floor(giveaway.endAt / 1000)}:R>`,
-    COLORS.purple
-  );
+  return embed;
 }
 
 async function finishGiveaway(id) {
   const giveaway = data.giveaways[id];
   if (!giveaway || giveaway.resultPosted) return;
 
-  // Pick and save the winner once. Restarts won't reroll the result.
   if (!giveaway.ended) {
     giveaway.ended = true;
+
     const entries = Object.keys(giveaway.entries || {});
 
     giveaway.winnerId = entries.length
@@ -371,14 +751,15 @@ async function finishGiveaway(id) {
   const guild = client.guilds.cache.get(giveaway.guildId);
 
   if (!guild) {
-    console.error(`Giveaway ${id}: guild unavailable; result remains saved.`);
+    console.error(`Giveaway ${id}: guild unavailable.`);
     return;
   }
 
   try {
     const channel = await guild.channels.fetch(giveaway.channelId);
+
     if (!channel || !channel.isTextBased()) {
-      throw new Error("Giveaway channel is missing or is not text-based.");
+      throw new Error("Giveaway channel is missing or not text-based.");
     }
 
     let message = null;
@@ -392,29 +773,30 @@ async function finishGiveaway(id) {
     if (message) {
       await message.edit({
         embeds: [giveawayEmbed(giveaway, true)],
-        components: [giveawayRow(id, true)]
+        components: [giveawayRow(id, true)],
+        allowedMentions: { parse: [] }
       });
     }
 
-    // Persist before announcing so a restart cannot choose a new winner.
     giveaway.resultPosted = true;
     await saveData();
 
     if (giveaway.winnerId) {
       await channel.send({
         content:
-          `🎉 Congratulations <@${giveaway.winnerId}>! ` +
+          `Congratulations <@${giveaway.winnerId}>! ` +
           `You won **${giveaway.prize}**. Contact PRIZEN staff to claim it.`,
         allowedMentions: { users: [giveaway.winnerId] }
       });
 
       try {
         const winner = await client.users.fetch(giveaway.winnerId);
+
         await winner.send({
           embeds: [
             makeEmbed(
-              "You won a PRIZEN giveaway!",
-              `You won **${giveaway.prize}** in **${guild.name}**.\n` +
+              "You Won a PRIZEN Giveaway",
+              `You won **${giveaway.prize}** in **${guild.name}**.\n\n` +
               "Contact the server's staff to arrange your prize."
             )
           ]
@@ -422,8 +804,7 @@ async function finishGiveaway(id) {
       } catch {
         await logToGuild(
           guild,
-          `⚠️ Could not DM giveaway winner <@${giveaway.winnerId}>. ` +
-          "Please contact them in the server."
+          `Could not DM giveaway winner <@${giveaway.winnerId}>. Please contact them in the server.`
         );
       }
     } else {
@@ -434,7 +815,7 @@ async function finishGiveaway(id) {
 
     await logToGuild(
       guild,
-      `🎉 Giveaway ended: **${giveaway.prize}**. ` +
+      `Giveaway ended: **${giveaway.prize}**. ` +
       `Entries: ${Object.keys(giveaway.entries || {}).length}. ` +
       `Winner: ${giveaway.winnerId ? `<@${giveaway.winnerId}>` : "None"}.`
     );
@@ -503,8 +884,8 @@ async function closeTicket(interaction, channel) {
       ownerId: ownerId || null,
       closedAt: Date.now()
     };
-    await saveData();
 
+    await saveData();
     await channel.delete("PRIZEN support ticket closed");
   } catch (error) {
     console.error("Ticket close failed:", error.message);
@@ -524,7 +905,6 @@ client.once(Events.ClientReady, async readyClient => {
     console.error("Slash command registration failed:", error);
   }
 
-  // Restore unfinished giveaways after restarts.
   for (const [id, giveaway] of Object.entries(data.giveaways)) {
     if (!giveaway.resultPosted) scheduleGiveaway(id);
   }
@@ -547,7 +927,6 @@ client.on(Events.InteractionCreate, async interaction => {
         return safeReply(interaction, "Use this command inside the PRIZEN server.");
       }
 
-      // SETUP
       if (commandName === "setup") {
         if (!await requireStaff(interaction)) return;
 
@@ -574,9 +953,10 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      // All commands except ticket-close require staff.
-      if (commandName !== "ticket-close" &&
-          !await requireStaff(interaction)) return;
+      if (
+        commandName !== "ticket-close" &&
+        !await requireStaff(interaction)
+      ) return;
 
       // WARN
       if (commandName === "warn") {
@@ -621,7 +1001,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
         await logToGuild(
           guild,
-          `⚠️ **Warning:** ${user.tag} (${user.id})\n` +
+          `Warning: ${user.tag} (${user.id})\n` +
           `Moderator: ${interaction.user.tag}\nReason: ${reason}\n` +
           `Total recorded: ${data.warnings[key].length}`
         );
@@ -651,7 +1031,10 @@ client.on(Events.InteractionCreate, async interaction => {
           user.id === client.user.id ||
           member.permissions.has(PermissionFlagsBits.Administrator)
         ) {
-          return safeReply(interaction, "You cannot timeout yourself, the bot, or an administrator.");
+          return safeReply(
+            interaction,
+            "You cannot timeout yourself, the bot, or an administrator."
+          );
         }
 
         if (!member.moderatable) {
@@ -665,7 +1048,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
         await logToGuild(
           guild,
-          `⏱️ **Timeout:** ${user.tag}\nDuration: ${minutes} minutes\n` +
+          `Timeout: ${user.tag}\nDuration: ${minutes} minutes\n` +
           `Moderator: ${interaction.user.tag}\nReason: ${reason}`
         );
 
@@ -685,11 +1068,13 @@ client.on(Events.InteractionCreate, async interaction => {
 
         try {
           const deleted = await channel.bulkDelete(amount, true);
+
           await interaction.editReply(
             `Deleted ${deleted.size} recent message(s). Messages older than 14 days cannot be bulk-deleted.`
           );
         } catch (error) {
           console.error("Purge failed:", error);
+
           await interaction.editReply(
             "I could not delete those messages. Check my Manage Messages permission."
           );
@@ -725,13 +1110,13 @@ client.on(Events.InteractionCreate, async interaction => {
 
         await interaction.reply(
           shouldLock
-            ? "🔒 This channel is locked for @everyone."
-            : "🔓 The @everyone message restriction has been removed."
+            ? "This channel is locked for @everyone."
+            : "The @everyone message restriction has been removed."
         );
 
         await logToGuild(
           guild,
-          `${shouldLock ? "🔒 Locked" : "🔓 Unlocked"} ${channel} by ${interaction.user.tag}.`
+          `${shouldLock ? "Locked" : "Unlocked"} ${channel} by ${interaction.user.tag}.`
         );
         return;
       }
@@ -749,13 +1134,13 @@ client.on(Events.InteractionCreate, async interaction => {
         await safeReply(
           interaction,
           enabled
-            ? "🛡️ Raid mode enabled. New-member joins will be monitored more strictly."
+            ? "Raid mode enabled. New-member joins will be monitored more strictly."
             : "Raid mode disabled. Standard monitoring remains active."
         );
 
         await logToGuild(
           guild,
-          `🛡️ Raid mode ${enabled ? "ENABLED" : "DISABLED"} by ${interaction.user.tag}.`
+          `Raid mode ${enabled ? "ENABLED" : "DISABLED"} by ${interaction.user.tag}.`
         );
         return;
       }
@@ -764,7 +1149,9 @@ client.on(Events.InteractionCreate, async interaction => {
       if (commandName === "giveaway") {
         const prize = interaction.options.getString("prize");
         const minutes = interaction.options.getInteger("minutes");
-        const id = `${guild.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+        const id =
+          `${guild.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
         const giveaway = {
           guildId: guild.id,
@@ -790,12 +1177,13 @@ client.on(Events.InteractionCreate, async interaction => {
 
         giveaway.messageId = message.id;
         data.giveaways[id] = giveaway;
+
         await saveData();
         scheduleGiveaway(id);
 
         await logToGuild(
           guild,
-          `🎉 Giveaway started by ${interaction.user.tag}: **${prize}**.`
+          `Giveaway started by ${interaction.user.tag}: **${prize}**.`
         );
         return;
       }
@@ -821,11 +1209,17 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
 
-      // TICKET CLOSE COMMAND
+      // TICKET CLOSE
       if (commandName === "ticket-close") {
-        if (!channel || channel.type !== ChannelType.GuildText ||
-            !channel.name.startsWith("ticket-")) {
-          return safeReply(interaction, "This command can only be used inside a ticket channel.");
+        if (
+          !channel ||
+          channel.type !== ChannelType.GuildText ||
+          !channel.name.startsWith("ticket-")
+        ) {
+          return safeReply(
+            interaction,
+            "This command can only be used inside a ticket channel."
+          );
         }
 
         return closeTicket(interaction, channel);
@@ -860,9 +1254,9 @@ client.on(Events.InteractionCreate, async interaction => {
 
         giveaway.entries ||= {};
         giveaway.entries[interaction.user.id] = Date.now();
-        await saveData();
 
-        await safeReply(interaction, "🎉 You're entered! Good luck.");
+        await saveData();
+        await safeReply(interaction, "You're entered! Good luck.");
 
         try {
           await interaction.message.edit({
@@ -950,6 +1344,7 @@ client.on(Events.InteractionCreate, async interaction => {
             channelId: ticket.id,
             openedAt: Date.now()
           };
+
           await saveData();
 
           await ticket.send({
@@ -971,10 +1366,11 @@ client.on(Events.InteractionCreate, async interaction => {
 
           await logToGuild(
             guild,
-            `🎫 Ticket opened by ${interaction.user.tag}: ${ticket}`
+            `Ticket opened by ${interaction.user.tag}: ${ticket}`
           );
         } catch (error) {
           console.error("Ticket creation failed:", error);
+
           await interaction.editReply(
             "I couldn't create the ticket. Check my Manage Channels permission and the configured staff role."
           );
@@ -991,7 +1387,10 @@ client.on(Events.InteractionCreate, async interaction => {
           channel.type !== ChannelType.GuildText ||
           !channel.name.startsWith("ticket-")
         ) {
-          return safeReply(interaction, "This button only works in a ticket channel.");
+          return safeReply(
+            interaction,
+            "This button only works in a ticket channel."
+          );
         }
 
         return closeTicket(interaction, channel);
@@ -999,6 +1398,7 @@ client.on(Events.InteractionCreate, async interaction => {
     }
   } catch (error) {
     console.error("Interaction error:", error);
+
     await safeReply(
       interaction,
       "Something went wrong. Check the FadeHost console for the error details."
@@ -1026,7 +1426,7 @@ client.on(Events.GuildMemberAdd, async member => {
     if (joins.length >= 8) {
       await logToGuild(
         guild,
-        `🚨 **Possible join raid:** ${joins.length} members joined in 20 seconds. ` +
+        `Possible join raid: ${joins.length} members joined in 20 seconds. ` +
         `Raid mode is ${raidMode ? "ON" : "OFF"}. Please review the joins.`
       );
     }
@@ -1034,7 +1434,7 @@ client.on(Events.GuildMemberAdd, async member => {
     if (raidMode) {
       await logToGuild(
         guild,
-        `🛡️ Raid mode: new member joined — ${member.user.tag} (${member.id}).`
+        `Raid mode: new member joined — ${member.user.tag} (${member.id}).`
       );
     }
 
@@ -1105,7 +1505,6 @@ client.on(Events.MessageCreate, async message => {
 
     if (!tooManyMessages && !duplicateSpam && !mentionSpam) return;
 
-    // Prevent repeated timeout attempts every time the member sends a message.
     if (now - entry.lastActionAt < 60_000) return;
     entry.lastActionAt = now;
 
@@ -1114,12 +1513,13 @@ client.on(Events.MessageCreate, async message => {
     } catch {}
 
     let reason = "message flood";
+
     if (duplicateSpam) reason = "repeated duplicate messages";
     if (mentionSpam) reason = "excessive user mentions";
 
     await logToGuild(
       message.guild,
-      `🚫 **Anti-spam action:** ${message.author.tag} (${message.author.id})\n` +
+      `Anti-spam action: ${message.author.tag} (${message.author.id})\n` +
       `Reason: ${reason}\nChannel: ${message.channel}`
     );
 
@@ -1144,7 +1544,6 @@ client.on(Events.MessageCreate, async message => {
 
 // ========================================
 // SUSPICIOUS MESSAGE FLAGGING
-// Flags messages for staff review; no auto-ban.
 // ========================================
 
 client.on(Events.MessageCreate, async message => {
@@ -1166,7 +1565,7 @@ client.on(Events.MessageCreate, async message => {
 
     await logToGuild(
       message.guild,
-      `🔎 **Review flagged message**\n` +
+      `Review flagged message\n` +
       `Author: ${message.author.tag} (${message.author.id})\n` +
       `Channel: ${message.channel}\n` +
       `Message: ${message.content.slice(0, 700)}`
